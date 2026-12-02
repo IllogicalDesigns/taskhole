@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Taskhole is free software under the GNU GPL v3 or later. See LICENSE.
 """Command line client for Taskhole. Used by the taskhole-* Claude Code skills."""
 import argparse
 import http.client
@@ -102,7 +104,7 @@ def find_issue(ref):
     for p in api("GET", "/api/projects"):
         if p["key"].lower() == key.lower():
             board = api("GET", f"/api/projects/{p['id']}/board")
-            for i in board["issues"]:
+            for i in board["issues"] + api("GET", f"/api/projects/{p['id']}/archived"):
                 if i["num"] == int(num):
                     return p, board, i
     die("issue not found: " + ref)
@@ -112,7 +114,13 @@ def line(p, board, i):
     col = next(c["name"] for c in board["columns"] if c["id"] == i["column_id"])
     tags = ",".join(t["name"] for t in i["tags"])
     d = f" D{i['difficulty']}" if i["difficulty"] is not None else ""
-    return f"{p['key']}-{i['num']} [{col}] ({i['priority']}{d}) {i['title']}" + (f"  #{tags}" if tags else "")
+    extra = []
+    if i.get("archived"): extra.append("archived")
+    if i.get("due"): extra.append("due " + i["due"])
+    if i.get("blocked_count"): extra.append("blocked")
+    if i.get("check_total"): extra.append(f"checklist {i['check_done']}/{i['check_total']}")
+    return (f"{p['key']}-{i['num']} [{col}] ({i['priority']}{d}) {i['title']}"
+            + (f"  [{', '.join(extra)}]" if extra else "") + (f"  #{tags}" if tags else ""))
 
 
 def cmd_projects(a):
@@ -123,6 +131,8 @@ def cmd_projects(a):
 def cmd_board(a):
     p = find_project(a.project)
     board = api("GET", f"/api/projects/{p['id']}/board")
+    if a.archived:
+        board["issues"] = api("GET", f"/api/projects/{p['id']}/archived")
     order = {"high": 0, "medium": 1, "low": 2}
     for col in board["columns"]:
         if a.column and find_column(board, a.column)["id"] != col["id"]:
@@ -141,6 +151,13 @@ def cmd_show(a):
     print(line(p, board, i))
     print(f"created {time.strftime('%Y-%m-%d %H:%M', time.localtime(full['created']))}")
     print("\n" + (full["description"] or "(no description)"))
+    if full["checklist"]:
+        print("\nchecklist:")
+        for n, k in enumerate(full["checklist"], 1):
+            print(f"  {n}. [{'x' if k['done'] else ' '}] {k['text']}")
+    for label, refs in (("blocked by", full["blocked_by"]), ("blocks", full["blocks"])):
+        for b in refs:
+            print(f"{label}: {b['key']}-{b['num']} {b['title']}" + (" (done)" if b["done"] else ""))
     for att in full["attachments"]:
         print(f"\n[attachment] {att['filename']} {BASE}{att['url']}")
     for c in full["comments"]:
@@ -148,6 +165,10 @@ def cmd_show(a):
         print(c["body"])
         for att in c["attachments"]:
             print(f"[attachment] {att['filename']} {BASE}{att['url']}")
+    if full["activity"]:
+        print("\n--- history (newest first)")
+        for ev in full["activity"][:10]:
+            print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(ev['created']))}  {ev['text']}")
 
 
 def upload(issue_id, path):
@@ -173,6 +194,8 @@ def cmd_add(a):
             "priority": a.priority, "tags": a.tag, "ai": not a.human}
     if a.difficulty is not None:
         body["difficulty"] = a.difficulty
+    if a.due:
+        body["due"] = a.due
     i = api("POST", f"/api/projects/{p['id']}/issues", body)
     for f in a.attach:
         upload(i["id"], f)
@@ -186,6 +209,7 @@ def cmd_edit(a):
     if a.desc is not None: body["description"] = a.desc
     if a.priority: body["priority"] = a.priority
     if a.difficulty is not None: body["difficulty"] = a.difficulty
+    if a.due: body["due"] = None if a.due == "none" else a.due
     if not body:
         die("nothing to change")
     api("PATCH", f"/api/issues/{i['id']}", body)
@@ -202,7 +226,7 @@ def cmd_move(a):
 def cmd_comment(a):
     p, board, i = find_issue(a.issue)
     ids = [upload(i["id"], f)["id"] for f in a.attach]
-    api("POST", f"/api/issues/{i['id']}/comments", {"body": a.text, "attachments": ids})
+    api("POST", f"/api/issues/{i['id']}/comments", {"body": a.text, "attachments": ids, "ai": not a.human})
     print("commented on " + a.issue)
 
 
@@ -236,6 +260,48 @@ def cmd_delete(a):
     print("deleted " + a.issue)
 
 
+def cmd_search(a):
+    for r in api("GET", "/api/search?q=" + urllib.parse.quote(a.text)):
+        print(f"{r['key']}-{r['num']} [{r['column_name']}] {r['title']}" + (" (archived)" if r["archived"] else "")
+              + f"  ({r['project_name']})")
+
+
+def cmd_archive(a):
+    p, board, i = find_issue(a.issue)
+    api("PATCH", f"/api/issues/{i['id']}", {"archived": a.cmd == "archive"})
+    print(("archived " if a.cmd == "archive" else "restored ") + a.issue)
+
+
+def cmd_blocked_by(a):
+    p, board, i = find_issue(a.issue)
+    if a.cmd == "blocked-by":
+        api("POST", f"/api/issues/{i['id']}/blockers", {"key": a.other})
+        print(f"{a.issue} is now blocked by {a.other}")
+    else:
+        q, qb, other = find_issue(a.other)
+        api("DELETE", f"/api/issues/{i['id']}/blockers/{other['id']}")
+        print(f"{a.issue} is no longer blocked by {a.other}")
+
+
+def cmd_todo(a):
+    p, board, i = find_issue(a.issue)
+    if a.action == "add":
+        if not a.arg:
+            die("todo add needs the item text")
+        api("POST", f"/api/issues/{i['id']}/checklist", {"text": a.arg})
+        print(f"added item to {a.issue}")
+        return
+    items = api("GET", f"/api/issues/{i['id']}")["checklist"]
+    if not (a.arg or "").isdigit() or not 1 <= int(a.arg) <= len(items):
+        die(f"give an item number 1-{len(items)} (see 'show {a.issue}')")
+    k = items[int(a.arg) - 1]
+    if a.action == "rm":
+        api("DELETE", f"/api/checklist/{k['id']}")
+    else:
+        api("PATCH", f"/api/checklist/{k['id']}", {"done": a.action == "done"})
+    print(f"{a.action} {a.arg}: {k['text']}")
+
+
 def cmd_column(a):
     p = find_project(a.project)
     api("POST", f"/api/projects/{p['id']}/columns", {"name": a.name})
@@ -252,22 +318,29 @@ def main():
         return s
 
     add("projects", cmd_projects)
-    s = add("board", cmd_board); s.add_argument("-p", "--project"); s.add_argument("-c", "--column"); s.add_argument("--tag", action="append", default=[])
+    s = add("board", cmd_board); s.add_argument("-p", "--project"); s.add_argument("-c", "--column"); s.add_argument("--tag", action="append", default=[]); s.add_argument("--archived", action="store_true", help="list archived issues instead")
     s = add("show", cmd_show); s.add_argument("issue")
     s = add("add", cmd_add)
     s.add_argument("title"); s.add_argument("-p", "--project"); s.add_argument("-c", "--column")
     s.add_argument("-d", "--desc"); s.add_argument("--priority", choices=["low", "medium", "high"], default="medium")
-    s.add_argument("--difficulty", type=int); s.add_argument("--tag", action="append", default=[])
+    s.add_argument("--difficulty", type=int); s.add_argument("--due", metavar="YYYY-MM-DD"); s.add_argument("--tag", action="append", default=[])
     s.add_argument("--attach", action="append", default=[]); s.add_argument("--human", action="store_true", help="do not add the AI added tag")
     s = add("edit", cmd_edit)
     s.add_argument("issue"); s.add_argument("--title"); s.add_argument("-d", "--desc")
     s.add_argument("--priority", choices=["low", "medium", "high"]); s.add_argument("--difficulty", type=int)
+    s.add_argument("--due", metavar="YYYY-MM-DD|none")
     s = add("move", cmd_move); s.add_argument("issue"); s.add_argument("column")
-    s = add("comment", cmd_comment); s.add_argument("issue"); s.add_argument("text"); s.add_argument("--attach", action="append", default=[])
+    s = add("comment", cmd_comment); s.add_argument("issue"); s.add_argument("text"); s.add_argument("--attach", action="append", default=[]); s.add_argument("--human", action="store_true", help="do not mark the comment as AI added")
     s = add("attach", cmd_attach); s.add_argument("issue"); s.add_argument("files", nargs="+")
     s = add("tag", cmd_tag); s.add_argument("issue"); s.add_argument("tags", nargs="+")
     s = add("untag", cmd_untag); s.add_argument("issue"); s.add_argument("tags", nargs="+")
     s = add("delete", cmd_delete); s.add_argument("issue")
+    s = add("search", cmd_search); s.add_argument("text")
+    s = add("archive", cmd_archive); s.add_argument("issue")
+    s = add("unarchive", cmd_archive); s.add_argument("issue")
+    s = add("blocked-by", cmd_blocked_by); s.add_argument("issue"); s.add_argument("other")
+    s = add("unblock", cmd_blocked_by); s.add_argument("issue"); s.add_argument("other")
+    s = add("todo", cmd_todo); s.add_argument("issue"); s.add_argument("action", choices=["add", "done", "undo", "rm"]); s.add_argument("arg", nargs="?")
     s = add("column-add", cmd_column); s.add_argument("name"); s.add_argument("-p", "--project")
 
     a = ap.parse_args()

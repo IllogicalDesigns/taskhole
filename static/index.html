@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later. Taskhole is free software under the GNU GPL v3 or later. See LICENSE. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -7,6 +8,7 @@
 <link rel="icon" href="/icon.svg">
 <style>
 :root {
+  color-scheme: dark;
   --bg: #000; --panel: #000; --card: #0d0e11; --line: #2a2d33; --text: #e6e8ec;
   --dim: #8b93a1; --accent: #f2b134; --accent-ink: #1a1405; --danger: #e5584f;
   --low: #5aa9e6; --medium: #f2b134; --high: #e5584f;
@@ -92,6 +94,45 @@ h4 { margin: 20px 0 8px; font-size: 12px; letter-spacing: .06em; text-transform:
 .hint { color: var(--dim); font-size: 12px; }
 #lightbox { background: none; border: 0; max-width: 96vw; max-height: 96vh; }
 #lightbox img { max-width: 96vw; max-height: 96vh; display: block; }
+a.btnlike { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; color: var(--text); text-decoration: none; }
+a.btnlike:hover { border-color: var(--dim); }
+.md { word-break: break-word; }
+.md p { margin: 0 0 8px; }
+.md > :last-child { margin-bottom: 0; }
+.md code { background: #15171b; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font-family: ui-monospace, monospace; font-size: 12.5px; }
+.md pre { background: #0b0c0e; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; overflow-x: auto; margin: 0 0 8px; }
+.md pre code { background: none; border: 0; padding: 0; }
+.md ul, .md ol { margin: 0 0 8px; padding-left: 22px; }
+.md blockquote { margin: 0 0 6px; padding: 0 10px; border-left: 3px solid var(--line); color: var(--dim); }
+.md .mdh { font-weight: 700; margin: 6px 0 4px; }
+.md .mdh1 { font-size: 18px; } .md .mdh2 { font-size: 16px; } .md .mdh3 { font-size: 14px; }
+.md a { color: var(--accent); }
+#i-desc-view { border: 1px solid transparent; border-radius: 6px; padding: 6px 8px; margin-left: -8px; cursor: text; min-height: 28px; }
+#i-desc-view:hover { border-color: var(--line); }
+.comment .text.md { white-space: normal; }
+.chk { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.chk input[type=checkbox] { width: auto; flex: none; }
+.chk .chk-text { flex: 1; background: transparent; border-color: transparent; padding: 3px 6px; }
+.chk .chk-text:hover, .chk .chk-text:focus { border-color: var(--line); }
+.chk .chk-text.done { text-decoration: line-through; color: var(--dim); }
+.lnk { display: flex; gap: 6px; align-items: baseline; margin-bottom: 4px; font-size: 13px; }
+.lnk a { color: var(--accent); white-space: nowrap; }
+.lnk.done span.t { color: var(--dim); text-decoration: line-through; }
+.lnk .x { cursor: pointer; margin-left: auto; color: var(--dim); }
+.diff.over { color: var(--danger); border-color: var(--danger); }
+.act { font-size: 12.5px; margin-bottom: 3px; }
+.arow { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; }
+.arow .t { flex: 1; cursor: pointer; }
+.searchbox { position: relative; }
+.searchbox input { width: 240px; }
+#search-results { position: absolute; top: 100%; left: 0; width: 420px; max-height: 60vh; overflow-y: auto; margin-top: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; z-index: 20; padding: 4px; }
+.hit { padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.hit:hover, .hit.sel { background: #1a1c21; }
+.hit .meta { margin-top: 2px; }
+.tagrow { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.tagrow input[type=color] { width: 40px; height: 30px; padding: 0; flex: none; }
+.tagrow input[type=text] { flex: 1; }
+.tagrow .hint { width: 70px; text-align: right; flex: none; }
 .empty { color: var(--dim); padding: 6px 2px; font-size: 13px; }
 .menu { position: relative; }
 .menu-pop { position: absolute; right: 0; top: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 4px; z-index: 5; min-width: 150px; }
@@ -106,6 +147,13 @@ h4 { margin: 20px 0 8px; font-size: 12px; letter-spacing: .06em; text-transform:
   <button id="new-project">+ Project</button>
   <button id="rename-project" class="ghost">Rename</button>
   <button id="delete-project" class="ghost danger">Delete</button>
+  <div class="searchbox">
+    <input id="search" type="search" placeholder="Search  ( / )" autocomplete="off">
+    <div id="search-results" hidden></div>
+  </div>
+  <button id="manage-tags">Tags</button>
+  <button id="open-archive">Archive</button>
+  <a id="backup" class="btnlike" href="/api/backup" download title="Download a zip of the database and all uploads">Backup</a>
   <div class="spacer"></div>
   <span class="hint">Sort:</span>
   <label class="hint sortopt"><input type="checkbox" id="sort-prio"> Priority</label>
@@ -121,7 +169,11 @@ h4 { margin: 20px 0 8px; font-size: 12px; letter-spacing: .06em; text-transform:
       <div class="key" id="i-key"></div>
       <input id="i-title" placeholder="Title">
       <h4>Description</h4>
-      <textarea id="i-desc" rows="6" placeholder="What's going on?"></textarea>
+      <textarea id="i-desc" rows="6" placeholder="What's going on? Markdown works."></textarea>
+      <div id="i-desc-view" class="md" hidden title="Click to edit"></div>
+      <h4>Checklist <span id="chk-progress" class="hint"></span></h4>
+      <div id="i-check"></div>
+      <input id="chk-input" placeholder="Add an item, Enter">
       <h4>Attachments</h4>
       <div id="i-files" class="files thumbs"></div>
       <div style="margin-top:8px"><button id="i-attach">+ Add images / videos</button></div>
@@ -137,6 +189,7 @@ h4 { margin: 20px 0 8px; font-size: 12px; letter-spacing: .06em; text-transform:
           <button class="primary" id="c-post">Comment</button>
         </div>
       </div>
+      <details style="margin-top:20px"><summary class="hint">Activity</summary><div id="i-activity" style="margin-top:8px"></div></details>
     </div>
     <div class="dlg-side">
       <label>Status</label><select id="i-column"></select>
@@ -145,13 +198,30 @@ h4 { margin: 20px 0 8px; font-size: 12px; letter-spacing: .06em; text-transform:
       <label>Difficulty (0-100)</label><input id="i-diff" type="number" min="0" max="100" step="1" placeholder="unset">
       <label>Tags</label><div id="i-tags"></div><input id="i-tag-input" list="tag-list" placeholder="add tag, Enter">
       <datalist id="tag-list"></datalist>
+      <label>Due date</label><input id="i-due" type="date">
+      <label>Blocked by</label><div id="i-blockedby"></div>
+      <input id="blk-input" placeholder="KEY-N, Enter">
+      <label>Blocks</label><div id="i-blocks"></div>
       <label>Created</label><div id="i-created" class="hint"></div>
       <label>Updated</label><div id="i-updated" class="hint"></div>
       <div style="margin-top:24px; display:flex; gap:8px;">
         <button id="i-close" style="flex:1">Close</button>
         <button id="i-delete" class="danger">Delete</button>
       </div>
+      <button id="i-archive" style="width:100%;margin-top:8px">Archive</button>
     </div>
+  </div>
+</dialog>
+<dialog id="tags-dlg" style="width:min(560px,94vw)">
+  <div style="padding:16px 18px">
+    <div style="display:flex;align-items:center"><h4 style="margin:0">Manage tags</h4><div class="spacer"></div><button id="tags-close">Close</button></div>
+    <div id="tags-list" style="margin-top:12px"></div>
+  </div>
+</dialog>
+<dialog id="archive-dlg" style="width:min(620px,94vw)">
+  <div style="padding:16px 18px">
+    <div style="display:flex;align-items:center"><h4 style="margin:0">Archived issues</h4><div class="spacer"></div><button id="archive-close">Close</button></div>
+    <div id="archive-list" style="margin-top:12px"></div>
   </div>
 </dialog>
 <dialog id="lightbox"><img alt=""></dialog>

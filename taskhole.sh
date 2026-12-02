@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Taskhole is free software under the GNU GPL v3 or later. See LICENSE.
 # Start the Taskhole server if it is not running, then open it in the browser.
 DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 HOST="${TASKHOLE_HOST:-127.0.0.1}"

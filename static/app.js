@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Taskhole is free software under the GNU GPL v3 or later. See LICENSE.
 "use strict";
 const $ = (s) => document.querySelector(s);
 
@@ -108,6 +110,7 @@ function renderFilterBar() {
 function renderBoard() {
   const { columns, project } = state.board;
   renderFilterBar();
+  $("#open-archive").textContent = "Archive" + (state.board.archived_count ? ` (${state.board.archived_count})` : "");
   const issues = state.board.issues.filter(passes);
   const els = columns.map((col, ci) => {
     const list = issues.filter((i) => i.column_id === col.id);
@@ -150,7 +153,10 @@ function card(i, project) {
       h("span", {}, `${project.key}-${i.num}`),
       i.difficulty != null ? h("span", { class: "diff", title: "Difficulty" }, `D${i.difficulty}`) : null,
       i.comment_count ? h("span", {}, `💬 ${i.comment_count}`) : null,
-      i.attachment_count ? h("span", {}, `📎 ${i.attachment_count}`) : null));
+      i.attachment_count ? h("span", {}, `📎 ${i.attachment_count}`) : null,
+      i.check_total ? h("span", { title: "Checklist" }, `☑ ${i.check_done}/${i.check_total}`) : null,
+      i.blocked_count ? h("span", { title: "Blocked by an open issue" }, "🔒") : null,
+      i.due ? dueBadge(i) : null));
   el.addEventListener("dragstart", (e) => { dragId = i.id; el.classList.add("dragging"); e.dataTransfer.setData("text/plain", String(i.id)); });
   el.addEventListener("dragend", () => { dragId = null; el.classList.remove("dragging"); });
   return el;
@@ -186,6 +192,9 @@ function colMenu(col, idx, total) {
     } }, "Rename"),
     idx > 0 ? h("button", { onclick: async () => { await api("PATCH", `/api/columns/${col.id}`, { index: idx - 1 }); loadBoard(); } }, "Move left") : null,
     idx < total - 1 ? h("button", { onclick: async () => { await api("PATCH", `/api/columns/${col.id}`, { index: idx + 1 }); loadBoard(); } }, "Move right") : null,
+    h("button", { onclick: async () => {
+      if (confirm(`Archive every issue in "${col.name}"?`)) { await api("PATCH", `/api/columns/${col.id}`, { archive_all: true }); loadBoard(); }
+    } }, "Archive all"),
     h("button", { class: "danger", onclick: async () => {
       if (confirm(`Delete column "${col.name}"? Its issues move to the first other column.`)) {
         await api("DELETE", `/api/columns/${col.id}`); loadBoard();
@@ -219,9 +228,12 @@ async function openIssue(id) {
 
 function renderIssue() {
   const i = state.issue, p = state.board.project;
-  $("#i-key").textContent = `${p.key}-${i.num}`;
+  $("#i-key").textContent = `${p.key}-${i.num}` + (i.archived ? " (archived)" : "");
   $("#i-title").value = i.title;
   $("#i-desc").value = i.description;
+  $("#i-desc-view").innerHTML = md(i.description);
+  showDesc(!i.description.trim());
+  $("#i-due").value = i.due || "";
   $("#i-column").replaceChildren(...state.board.columns.map((c) => h("option", { value: c.id }, c.name)));
   $("#i-column").value = i.column_id;
   $("#i-priority").value = i.priority;
@@ -233,6 +245,8 @@ function renderIssue() {
   $("#i-files").replaceChildren(...(i.attachments.length ? i.attachments.map((a) => fileEl(a, () => delAttachment(a))) : [h("span", { class: "hint" }, "None yet")]));
   $("#i-comments").replaceChildren(...(i.comments.length ? i.comments.map(commentEl) : [h("div", { class: "empty" }, "No comments yet")]));
   renderPending();
+  renderChecklist(i); renderLinks(i); renderActivity(i);
+  $("#i-archive").textContent = i.archived ? "Restore" : "Archive";
 }
 
 function fileEl(a, onDelete) {
@@ -244,23 +258,11 @@ function fileEl(a, onDelete) {
   return h("div", { class: "file" }, inner, onDelete ? h("button", { class: "x", title: "Remove", onclick: onDelete }, "×") : null);
 }
 
-function linkify(text) {
-  const frag = document.createDocumentFragment();
-  const re = /https?:\/\/[^\s<]+/g;
-  let last = 0, m;
-  while ((m = re.exec(text))) {
-    frag.append(text.slice(last, m.index));
-    frag.append(h("a", { href: m[0], target: "_blank", rel: "noopener noreferrer" }, m[0]));
-    last = m.index + m[0].length;
-  }
-  frag.append(text.slice(last));
-  return frag;
-}
-
 function commentEl(c) {
-  const text = h("div", { class: "text" }, linkify(c.body));
+  const text = h("div", { class: "text md" });
+  text.innerHTML = md(c.body);
   const box = h("div", { class: "comment" },
-    h("div", { class: "when" }, fmt(c.created), h("span", { class: "spacer" }),
+    h("div", { class: "when" }, fmt(c.created), c.ai ? h("span", { class: "tag", style: "--c:#a78bfa" }, "AI added") : null, h("span", { class: "spacer" }),
       h("button", { class: "ghost", onclick: () => editComment(c, box, text) }, "Edit"),
       h("button", { class: "ghost", onclick: async () => {
         if (confirm("Delete this comment?")) { await api("DELETE", `/api/comments/${c.id}`); refreshIssue(); }
@@ -297,6 +299,9 @@ async function saveField(field, value) {
 }
 $("#i-title").onchange = (e) => { if (e.target.value.trim()) saveField("title", e.target.value); else e.target.value = state.issue.title; };
 $("#i-desc").onchange = (e) => saveField("description", e.target.value);
+$("#i-desc").addEventListener("blur", (e) => { $("#i-desc-view").innerHTML = md(e.target.value); showDesc(!e.target.value.trim()); });
+$("#i-desc-view").addEventListener("click", (e) => { if (!e.target.closest("a")) { showDesc(true); $("#i-desc").focus(); } });
+$("#i-due").onchange = (e) => saveField("due", e.target.value || null);
 $("#i-column").onchange = (e) => saveField("column_id", Number(e.target.value));
 $("#i-diff").onchange = (e) => {
   const raw = e.target.value.trim();
@@ -377,5 +382,218 @@ $("#c-post").onclick = async () => {
   await refreshIssue();
   loadBoard();
 };
+
+// ---------- search ----------
+const sInput = $("#search"), sRes = $("#search-results");
+let sTimer;
+sInput.addEventListener("input", () => { clearTimeout(sTimer); sTimer = setTimeout(runSearch, 200); });
+sInput.addEventListener("focus", () => { if (sInput.value.trim()) runSearch(); });
+document.addEventListener("click", (e) => { if (!e.target.closest(".searchbox")) sRes.hidden = true; });
+
+async function runSearch() {
+  const q = sInput.value.trim();
+  if (!q) { sRes.hidden = true; return; }
+  const hits = await api("GET", "/api/search?q=" + encodeURIComponent(q));
+  if (sInput.value.trim() !== q) return;
+  sRes.replaceChildren(...(hits.length ? hits.map((r) => h("div", { class: "hit", onclick: () => gotoIssue(r) },
+    h("div", {}, r.title),
+    h("div", { class: "meta" }, `${r.key}-${r.num}`, h("span", {}, r.column_name), h("span", {}, r.project_name), r.archived ? h("span", {}, "archived") : null))) : [h("div", { class: "empty" }, "No matches")]));
+  sRes.hidden = false;
+}
+
+async function gotoIssue(r) {
+  sRes.hidden = true;
+  sInput.value = "";
+  if (r.project_id !== state.pid) {
+    state.pid = r.project_id;
+    $("#project-select").value = r.project_id;
+    await loadBoard();
+  }
+  openIssue(r.id);
+}
+
+// ---------- tag manager ----------
+const tagsDlg = $("#tags-dlg");
+$("#manage-tags").onclick = async () => { await renderTagList(); tagsDlg.showModal(); };
+$("#tags-close").onclick = () => tagsDlg.close();
+tagsDlg.addEventListener("mousedown", (e) => { if (e.target === tagsDlg) tagsDlg.close(); });
+tagsDlg.addEventListener("close", loadBoard);
+
+async function renderTagList() {
+  const tags = await api("GET", "/api/tags");
+  $("#tags-list").replaceChildren(...(tags.length ? tags.map(tagRow) : [h("div", { class: "empty" }, "No tags yet")]));
+}
+
+function tagRow(t) {
+  const locked = t.name.toLowerCase() === "ai added";
+  const color = h("input", { type: "color", value: t.color, title: "Colour",
+    onchange: async (e) => { await api("PATCH", `/api/tags/${t.id}`, { color: e.target.value }); } });
+  const name = h("input", { type: "text", value: t.name, maxlength: "40", disabled: locked,
+    onchange: async (e) => {
+      try { await api("PATCH", `/api/tags/${t.id}`, { name: e.target.value }); } catch (err) { /* reverted below */ }
+      renderTagList();
+    } });
+  const del = locked ? h("span", { style: "width:62px;flex:none" }) : h("button", { class: "danger",
+    onclick: async () => {
+      if (confirm(`Delete tag "${t.name}"? It is removed from ${t.count} issue(s).`)) { await api("DELETE", `/api/tags/${t.id}`); renderTagList(); }
+    } }, "Delete");
+  return h("div", { class: "tagrow" }, color, name, h("span", { class: "hint" }, `${t.count} issue${t.count === 1 ? "" : "s"}`), del);
+}
+
+// ---------- keyboard shortcuts ----------
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && document.activeElement === sInput) {
+    sInput.value = ""; sRes.hidden = true; sInput.blur(); return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.matches?.("input, textarea, select") || document.querySelector("dialog[open]")) return;
+  if (e.key === "/") { e.preventDefault(); sInput.focus(); sInput.select(); }
+  else if (e.key === "n") {
+    const btn = document.querySelector(".col .add button");
+    if (btn) { e.preventDefault(); btn.click(); }
+  }
+});
+
+// ---------- markdown ----------
+const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+function inline(text) {
+  const keys = state.projects.map((p) => p.key.replace(/[^A-Za-z0-9]/g, "")).filter(Boolean).join("|");
+  const re = new RegExp("(`[^`\\n]+`)|\\[([^\\]\\n]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)|(\\*\\*[^*\\n]+\\*\\*)|(?<![*\\w])(\\*[^*\\n]+\\*)(?![*\\w])|(https?:\\/\\/[^\\s<]+)"
+    + (keys ? "|\\b((?:" + keys + ")-\\d+)\\b" : ""), "g");
+  const link = (u, label) => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+  let out = "", last = 0, m;
+  while ((m = re.exec(text))) {
+    out += esc(text.slice(last, m.index));
+    last = m.index + m[0].length;
+    if (m[1]) out += `<code>${esc(m[1].slice(1, -1))}</code>`;
+    else if (m[2]) out += link(m[3], m[2]);
+    else if (m[4]) out += `<strong>${esc(m[4].slice(2, -2))}</strong>`;
+    else if (m[5]) out += `<em>${esc(m[5].slice(1, -1))}</em>`;
+    else if (m[6]) {
+      const tail = (m[6].match(/[.,;:!?)]+$/) || [""])[0];
+      const url = tail ? m[6].slice(0, -tail.length) : m[6];
+      out += link(url, url) + esc(tail);
+    } else if (m[7]) out += `<a href="#" class="ilink" data-key="${esc(m[7])}">${esc(m[7])}</a>`;
+  }
+  return out + esc(text.slice(last));
+}
+
+// Small markdown subset: headings, lists, quotes, fenced code, bold, italic, code, links. Input is escaped first.
+function md(src) {
+  let html = "", para = [], list = null, code = null;
+  const flushPara = () => { if (para.length) { html += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
+  const flushList = () => { if (list) { html += `</${list}>`; list = null; } };
+  for (const line of String(src || "").replace(/\r\n?/g, "\n").split("\n")) {
+    if (code) {
+      if (/^```/.test(line)) { html += `<pre><code>${esc(code.join("\n"))}</code></pre>`; code = null; } else code.push(line);
+      continue;
+    }
+    let m;
+    if (/^```/.test(line)) { flushPara(); flushList(); code = []; }
+    else if (!line.trim()) { flushPara(); flushList(); }
+    else if ((m = line.match(/^(#{1,3})\s+(.*)/))) { flushPara(); flushList(); html += `<div class="mdh mdh${m[1].length}">${inline(m[2])}</div>`; }
+    else if ((m = line.match(/^\s*[-*]\s+(.*)/)) || (m = line.match(/^\s*\d+\.\s+(.*)/))) {
+      flushPara();
+      const kind = /^\s*[-*]\s/.test(line) ? "ul" : "ol";
+      if (list !== kind) { flushList(); html += `<${kind}>`; list = kind; }
+      html += `<li>${inline(m[1])}</li>`;
+    }
+    else if ((m = line.match(/^>\s?(.*)/))) { flushPara(); flushList(); html += `<blockquote>${inline(m[1])}</blockquote>`; }
+    else { flushList(); para.push(line); }
+  }
+  if (code) html += `<pre><code>${esc(code.join("\n"))}</code></pre>`;
+  flushPara(); flushList();
+  return html;
+}
+
+function showDesc(editing) {
+  $("#i-desc").hidden = !editing;
+  $("#i-desc-view").hidden = editing;
+}
+
+// Links to other issues (KEY-N) open that issue, switching project if needed.
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.("a.ilink");
+  if (!a) return;
+  e.preventDefault();
+  openByKey(a.dataset.key);
+});
+async function openByKey(key) {
+  const r = await api("GET", "/api/resolve?key=" + encodeURIComponent(key));
+  gotoIssue({ id: r.id, project_id: r.project_id });
+}
+
+// ---------- due dates ----------
+function dueBadge(i) {
+  const last = state.board.columns[state.board.columns.length - 1];
+  const today = new Date().toLocaleDateString("en-CA");
+  const over = i.due < today && i.column_id !== last.id;
+  const label = new Date(i.due + "T00:00").toLocaleDateString([], { month: "short", day: "numeric" });
+  return h("span", { class: "diff" + (over ? " over" : ""), title: over ? "Overdue" : "Due " + i.due }, `📅 ${label}`);
+}
+
+// ---------- checklist ----------
+function renderChecklist(i) {
+  const done = i.checklist.filter((k) => k.done).length;
+  $("#chk-progress").textContent = i.checklist.length ? `${done}/${i.checklist.length}` : "";
+  const after = () => { refreshIssue(); loadBoard(); };
+  $("#i-check").replaceChildren(...i.checklist.map((k) => h("div", { class: "chk" },
+    h("input", { type: "checkbox", checked: k.done ? "" : false,
+      onchange: async (e) => { await api("PATCH", `/api/checklist/${k.id}`, { done: e.target.checked }); after(); } }),
+    h("input", { type: "text", class: "chk-text" + (k.done ? " done" : ""), value: k.text,
+      onchange: async (e) => { if (e.target.value.trim()) await api("PATCH", `/api/checklist/${k.id}`, { text: e.target.value }); refreshIssue(); } }),
+    h("button", { class: "ghost", title: "Remove", onclick: async () => { await api("DELETE", `/api/checklist/${k.id}`); after(); } }, "×"))));
+}
+$("#chk-input").addEventListener("keydown", async (e) => {
+  if (e.key !== "Enter" || !e.target.value.trim() || !state.issue) return;
+  await api("POST", `/api/issues/${state.issue.id}/checklist`, { text: e.target.value });
+  e.target.value = "";
+  refreshIssue(); loadBoard();
+});
+
+// ---------- blockers ----------
+function renderLinks(i) {
+  const row = (b, removable) => h("div", { class: "lnk" + (b.done ? " done" : "") },
+    h("a", { href: "#", class: "ilink", "data-key": `${b.key}-${b.num}` }, `${b.key}-${b.num}`),
+    h("span", { class: "t" }, b.title),
+    removable ? h("span", { class: "x", title: "Remove",
+      onclick: async () => { await api("DELETE", `/api/issues/${i.id}/blockers/${b.id}`); refreshIssue(); loadBoard(); } }, "×") : null);
+  $("#i-blockedby").replaceChildren(...i.blocked_by.map((b) => row(b, true)));
+  $("#i-blocks").replaceChildren(...(i.blocks.length ? i.blocks.map((b) => row(b, false)) : [h("span", { class: "hint" }, "None")]));
+}
+$("#blk-input").addEventListener("keydown", async (e) => {
+  if (e.key !== "Enter" || !e.target.value.trim() || !state.issue) return;
+  await api("POST", `/api/issues/${state.issue.id}/blockers`, { key: e.target.value });
+  e.target.value = "";
+  refreshIssue(); loadBoard();
+});
+
+// ---------- activity ----------
+function renderActivity(i) {
+  $("#i-activity").replaceChildren(...i.activity.map((a) => h("div", { class: "act" }, h("span", { class: "hint" }, fmt(a.created) + "  "), a.text)));
+}
+
+// ---------- archive ----------
+$("#i-archive").onclick = async () => {
+  const archive = !state.issue.archived;
+  await api("PATCH", `/api/issues/${state.issue.id}`, { archived: archive });
+  if (archive) dlg.close(); else { await refreshIssue(); loadBoard(); }
+};
+const arDlg = $("#archive-dlg");
+$("#open-archive").onclick = async () => { await renderArchive(); arDlg.showModal(); };
+$("#archive-close").onclick = () => arDlg.close();
+arDlg.addEventListener("mousedown", (e) => { if (e.target === arDlg) arDlg.close(); });
+arDlg.addEventListener("close", loadBoard);
+
+async function renderArchive() {
+  const list = await api("GET", `/api/projects/${state.pid}/archived`);
+  const key = state.board.project.key;
+  $("#archive-list").replaceChildren(...(list.length ? list.map((i) => h("div", { class: "arow" },
+    h("span", { class: "hint" }, `${key}-${i.num}`),
+    h("span", { class: "t", onclick: async () => { arDlg.close(); await openIssue(i.id); } }, i.title),
+    h("button", { onclick: async () => { await api("PATCH", `/api/issues/${i.id}`, { archived: false }); renderArchive(); } }, "Restore")))
+    : [h("div", { class: "empty" }, "Nothing archived")]));
+}
 
 loadProjects();

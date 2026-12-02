@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Taskhole is free software under the GNU GPL v3 or later. See LICENSE.
 """Taskhole: a small personal issue tracker. Standard library only."""
 import json
 import mimetypes
 import os
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import zipfile
 from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -48,6 +52,16 @@ CREATE TABLE IF NOT EXISTS issue_tags (
   issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
   tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
   PRIMARY KEY (issue_id, tag_id));
+CREATE TABLE IF NOT EXISTS checklist_items (
+  id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, pos INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS issue_blocks (
+  blocked_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  blocker_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  PRIMARY KEY (blocked_id, blocker_id));
+CREATE TABLE IF NOT EXISTS activity (
+  id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  text TEXT NOT NULL, created REAL NOT NULL);
 """
 
 
@@ -69,6 +83,29 @@ def clamp_diff(v):
         return max(0, min(100, int(v)))
     except (TypeError, ValueError):
         raise BadRequest("difficulty must be 0-100")
+
+
+def clean_due(v):
+    if v in (None, ""):
+        return None
+    v = str(v)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        raise BadRequest("due must be YYYY-MM-DD")
+    try:
+        time.strptime(v, "%Y-%m-%d")
+    except ValueError:
+        raise BadRequest("due must be a real date")
+    return v
+
+
+def log(con, iid, text):
+    con.execute("INSERT INTO activity (issue_id, text, created) VALUES (?,?,?)", (iid, text, time.time()))
+
+
+def issue_key(con, iid):
+    r = con.execute("SELECT p.key, i.num FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?",
+                    (iid,)).fetchone()
+    return "%s-%d" % (r["key"], r["num"]) if r else "?"
 
 
 def make_key(name):
@@ -159,16 +196,18 @@ def delete_project(con, body, q, pid):
     return {"ok": True}
 
 
-def board(con, body, q, pid):
-    p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-    if not p:
-        raise NotFound()
-    cols = rows(con.execute("SELECT * FROM columns WHERE project_id=? ORDER BY pos", (pid,)))
+def issue_list(con, pid, archived):
     issues = rows(con.execute("""
         SELECT i.*,
           (SELECT COUNT(*) FROM comments c WHERE c.issue_id=i.id) AS comment_count,
-          (SELECT COUNT(*) FROM attachments a WHERE a.issue_id=i.id) AS attachment_count
-        FROM issues i WHERE project_id=? ORDER BY pos""", (pid,)))
+          (SELECT COUNT(*) FROM attachments a WHERE a.issue_id=i.id) AS attachment_count,
+          (SELECT COUNT(*) FROM checklist_items k WHERE k.issue_id=i.id) AS check_total,
+          (SELECT COUNT(*) FROM checklist_items k WHERE k.issue_id=i.id AND k.done=1) AS check_done,
+          (SELECT COUNT(*) FROM issue_blocks b JOIN issues x ON x.id=b.blocker_id
+             JOIN columns xc ON xc.id=x.column_id
+             WHERE b.blocked_id=i.id AND x.archived=0
+               AND xc.pos < (SELECT MAX(pos) FROM columns WHERE project_id=x.project_id)) AS blocked_count
+        FROM issues i WHERE i.project_id=? AND i.archived=? ORDER BY i.pos""", (pid, archived)))
     by_issue = {}
     for r in con.execute("""SELECT it.issue_id, t.id, t.name, t.color FROM issue_tags it
         JOIN tags t ON t.id=it.tag_id JOIN issues i ON i.id=it.issue_id
@@ -176,7 +215,20 @@ def board(con, body, q, pid):
         by_issue.setdefault(r["issue_id"], []).append({"id": r["id"], "name": r["name"], "color": r["color"]})
     for i in issues:
         i["tags"] = by_issue.get(i["id"], [])
-    return {"project": dict(p), "columns": cols, "issues": issues}
+    return issues
+
+
+def board(con, body, q, pid):
+    p = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    if not p:
+        raise NotFound()
+    cols = rows(con.execute("SELECT * FROM columns WHERE project_id=? ORDER BY pos", (pid,)))
+    n = con.execute("SELECT COUNT(*) FROM issues WHERE project_id=? AND archived=1", (pid,)).fetchone()[0]
+    return {"project": dict(p), "columns": cols, "issues": issue_list(con, pid, 0), "archived_count": n}
+
+
+def archived_issues(con, body, q, pid):
+    return issue_list(con, pid, 1)
 
 
 def create_column(con, body, q, pid):
@@ -203,6 +255,10 @@ def update_column(con, body, q, cid):
         ids.insert(max(0, min(int(body["index"]), len(ids))), cid)
         for i, x in enumerate(ids):
             con.execute("UPDATE columns SET pos=? WHERE id=?", (i, x))
+    if body.get("archive_all"):
+        for r in con.execute("SELECT id FROM issues WHERE column_id=? AND archived=0", (cid,)).fetchall():
+            con.execute("UPDATE issues SET archived=1, updated=? WHERE id=?", (time.time(), r["id"]))
+            log(con, r["id"], "archived")
     return {"ok": True}
 
 
@@ -230,14 +286,18 @@ def create_issue(con, body, q, pid):
     cid = body.get("column_id")
     if not con.execute("SELECT 1 FROM columns WHERE id=? AND project_id=?", (cid, pid)).fetchone():
         raise BadRequest("bad column")
+    prio = body.get("priority", "medium")
+    if prio not in ("low", "medium", "high"):
+        raise BadRequest("priority must be low, medium or high")
     num = con.execute("SELECT COALESCE(MAX(num),0)+1 FROM issues WHERE project_id=?", (pid,)).fetchone()[0]
     pos = con.execute("SELECT COALESCE(MAX(pos),-1)+1 FROM issues WHERE column_id=?", (cid,)).fetchone()[0]
     now = time.time()
     cur = con.execute(
-        "INSERT INTO issues (project_id,num,title,description,column_id,priority,difficulty,pos,created,updated) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (pid, num, title, body.get("description", ""), cid, body.get("priority", "medium"),
-         clamp_diff(body.get("difficulty")), pos, now, now))
+        "INSERT INTO issues (project_id,num,title,description,column_id,priority,difficulty,due,pos,created,updated) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (pid, num, title, body.get("description", ""), cid, prio,
+         clamp_diff(body.get("difficulty")), clean_due(body.get("due")), pos, now, now))
+    log(con, cur.lastrowid, "created")
     for name in body.get("tags", []):
         add_tag(con, cur.lastrowid, name)
     if body.get("ai"):
@@ -245,6 +305,14 @@ def create_issue(con, body, q, pid):
     out = dict(con.execute("SELECT * FROM issues WHERE id=?", (cur.lastrowid,)).fetchone())
     out["tags"] = issue_tags(con, cur.lastrowid)
     return out
+
+
+def issue_refs(con, iid, mine, other):
+    return rows(con.execute("""
+        SELECT x.id, x.num, p.key, x.title, x.archived,
+               (xc.pos = (SELECT MAX(pos) FROM columns WHERE project_id=x.project_id)) AS done
+        FROM issue_blocks b JOIN issues x ON x.id=b.%s JOIN projects p ON p.id=x.project_id
+        JOIN columns xc ON xc.id=x.column_id WHERE b.%s=? ORDER BY p.key, x.num""" % (other, mine), (iid,)))
 
 
 def get_issue(con, body, q, iid):
@@ -259,6 +327,10 @@ def get_issue(con, body, q, iid):
     out["comments"] = rows(con.execute("SELECT * FROM comments WHERE issue_id=? ORDER BY id", (iid,)))
     for c in out["comments"]:
         c["attachments"] = [a for a in atts if a["comment_id"] == c["id"]]
+    out["checklist"] = rows(con.execute("SELECT * FROM checklist_items WHERE issue_id=? ORDER BY pos, id", (iid,)))
+    out["blocked_by"] = issue_refs(con, iid, "blocked_id", "blocker_id")
+    out["blocks"] = issue_refs(con, iid, "blocker_id", "blocked_id")
+    out["activity"] = rows(con.execute("SELECT * FROM activity WHERE issue_id=? ORDER BY id DESC LIMIT 100", (iid,)))
     return out
 
 
@@ -266,14 +338,40 @@ def update_issue(con, body, q, iid):
     i = con.execute("SELECT * FROM issues WHERE id=?", (iid,)).fetchone()
     if not i:
         raise NotFound()
-    for f in ("title", "description", "priority"):
-        if f in body:
-            v = body[f] if f != "title" else (body[f] or "").strip()
-            if f == "title" and not v:
-                raise BadRequest("title required")
-            con.execute("UPDATE issues SET %s=? WHERE id=?" % f, (v, iid))
+
+    def show(v):
+        return "unset" if v is None else str(v)
+
+    if "title" in body:
+        v = (body["title"] or "").strip()
+        if not v:
+            raise BadRequest("title required")
+        if v != i["title"]:
+            con.execute("UPDATE issues SET title=? WHERE id=?", (v, iid))
+            log(con, iid, 'renamed from "%s"' % i["title"])
+    if "description" in body and body["description"] != i["description"]:
+        con.execute("UPDATE issues SET description=? WHERE id=?", (body["description"], iid))
+        log(con, iid, "edited the description")
+    if "priority" in body and body["priority"] != i["priority"]:
+        if body["priority"] not in ("low", "medium", "high"):
+            raise BadRequest("priority must be low, medium or high")
+        con.execute("UPDATE issues SET priority=? WHERE id=?", (body["priority"], iid))
+        log(con, iid, "priority %s \u2192 %s" % (i["priority"], body["priority"]))
     if "difficulty" in body:
-        con.execute("UPDATE issues SET difficulty=? WHERE id=?", (clamp_diff(body["difficulty"]), iid))
+        v = clamp_diff(body["difficulty"])
+        if v != i["difficulty"]:
+            con.execute("UPDATE issues SET difficulty=? WHERE id=?", (v, iid))
+            log(con, iid, "difficulty %s \u2192 %s" % (show(i["difficulty"]), show(v)))
+    if "due" in body:
+        v = clean_due(body["due"])
+        if v != i["due"]:
+            con.execute("UPDATE issues SET due=? WHERE id=?", (v, iid))
+            log(con, iid, "due %s \u2192 %s" % (show(i["due"]), show(v)))
+    if "archived" in body:
+        v = 1 if body["archived"] else 0
+        if v != i["archived"]:
+            con.execute("UPDATE issues SET archived=? WHERE id=?", (v, iid))
+            log(con, iid, "archived" if v else "restored from the archive")
     if "column_id" in body or "index" in body:
         cid = int(body.get("column_id", i["column_id"]))
         if not con.execute("SELECT 1 FROM columns WHERE id=? AND project_id=?", (cid, i["project_id"])).fetchone():
@@ -285,6 +383,10 @@ def update_issue(con, body, q, iid):
         con.execute("UPDATE issues SET column_id=? WHERE id=?", (cid, iid))
         for n, x in enumerate(ids):
             con.execute("UPDATE issues SET pos=? WHERE id=?", (n, x))
+        if cid != i["column_id"]:
+            names = {r["id"]: r["name"] for r in con.execute(
+                "SELECT id, name FROM columns WHERE id IN (?,?)", (i["column_id"], cid))}
+            log(con, iid, "moved from %s to %s" % (names[i["column_id"]], names[cid]))
     con.execute("UPDATE issues SET updated=? WHERE id=?", (time.time(), iid))
     return {"ok": True}
 
@@ -296,21 +398,69 @@ def delete_issue(con, body, q, iid):
 
 
 def list_tags(con, body, q):
-    return rows(con.execute("SELECT * FROM tags ORDER BY name"))
+    return rows(con.execute(
+        "SELECT t.*, (SELECT COUNT(*) FROM issue_tags it WHERE it.tag_id=t.id) AS count FROM tags t ORDER BY t.name"))
+
+
+def update_tag(con, body, q, tid):
+    t = con.execute("SELECT * FROM tags WHERE id=?", (tid,)).fetchone()
+    if not t:
+        raise NotFound()
+    if "name" in body:
+        name = (body["name"] or "").strip()[:40]
+        if not name:
+            raise BadRequest("name required")
+        if t["name"].lower() == AI_TAG.lower() and name.lower() != AI_TAG.lower():
+            raise BadRequest("the AI added tag cannot be renamed")
+        try:
+            con.execute("UPDATE tags SET name=? WHERE id=?", (name, tid))
+        except sqlite3.IntegrityError:
+            raise BadRequest("a tag with that name already exists")
+    if "color" in body:
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", body["color"] or ""):
+            raise BadRequest("colour must look like #aabbcc")
+        con.execute("UPDATE tags SET color=? WHERE id=?", (body["color"].lower(), tid))
+    return {"ok": True}
+
+
+def search(con, body, q):
+    term = (q.get("q", [""])[0]).strip()
+    if not term:
+        return []
+    like = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+    return rows(con.execute("""
+        SELECT i.id, i.num, i.title, i.archived, i.project_id, p.key, p.name AS project_name, c.name AS column_name
+        FROM issues i JOIN projects p ON p.id=i.project_id JOIN columns c ON c.id=i.column_id
+        WHERE i.title LIKE ?1 ESCAPE '!' OR i.description LIKE ?1 ESCAPE '!'
+           OR (p.key || '-' || i.num) LIKE ?1 ESCAPE '!'
+           OR EXISTS (SELECT 1 FROM comments m WHERE m.issue_id=i.id AND m.body LIKE ?1 ESCAPE '!')
+           OR EXISTS (SELECT 1 FROM issue_tags it JOIN tags t ON t.id=it.tag_id
+                      WHERE it.issue_id=i.id AND t.name LIKE ?1 ESCAPE '!')
+        ORDER BY i.updated DESC LIMIT 30""", (like,)))
 
 
 def add_issue_tag(con, body, q, iid):
     if not con.execute("SELECT 1 FROM issues WHERE id=?", (iid,)).fetchone():
         raise NotFound()
-    return add_tag(con, iid, body.get("name"))
+    t = get_tag(con, body.get("name"))
+    if not con.execute("SELECT 1 FROM issue_tags WHERE issue_id=? AND tag_id=?", (iid, t["id"])).fetchone():
+        con.execute("INSERT INTO issue_tags (issue_id, tag_id) VALUES (?,?)", (iid, t["id"]))
+        log(con, iid, 'tagged "%s"' % t["name"])
+    return t
 
 
 def remove_issue_tag(con, body, q, iid, tid):
-    con.execute("DELETE FROM issue_tags WHERE issue_id=? AND tag_id=?", (iid, tid))
+    t = con.execute("SELECT name FROM tags WHERE id=?", (tid,)).fetchone()
+    cur = con.execute("DELETE FROM issue_tags WHERE issue_id=? AND tag_id=?", (iid, tid))
+    if t and cur.rowcount:
+        log(con, iid, 'removed tag "%s"' % t["name"])
     return {"ok": True}
 
 
 def delete_tag(con, body, q, tid):
+    t = con.execute("SELECT name FROM tags WHERE id=?", (tid,)).fetchone()
+    if t and t["name"].lower() == AI_TAG.lower():
+        raise BadRequest("the AI added tag cannot be deleted")
     con.execute("DELETE FROM tags WHERE id=?", (tid,))
     return {"ok": True}
 
@@ -322,7 +472,8 @@ def create_comment(con, body, q, iid):
         raise BadRequest("empty comment")
     if not con.execute("SELECT 1 FROM issues WHERE id=?", (iid,)).fetchone():
         raise NotFound()
-    cur = con.execute("INSERT INTO comments (issue_id, body, created) VALUES (?,?,?)", (iid, text, time.time()))
+    cur = con.execute("INSERT INTO comments (issue_id, body, created, ai) VALUES (?,?,?,?)",
+                      (iid, text, time.time(), 1 if body.get("ai") else 0))
     for a in ids:
         con.execute("UPDATE attachments SET comment_id=? WHERE id=? AND issue_id=?", (cur.lastrowid, a, iid))
     con.execute("UPDATE issues SET updated=? WHERE id=?", (time.time(), iid))
@@ -347,6 +498,84 @@ def delete_attachment(con, body, q, aid):
     return {"ok": True}
 
 
+def add_check(con, body, q, iid):
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise BadRequest("text required")
+    if not con.execute("SELECT 1 FROM issues WHERE id=?", (iid,)).fetchone():
+        raise NotFound()
+    pos = con.execute("SELECT COALESCE(MAX(pos),-1)+1 FROM checklist_items WHERE issue_id=?", (iid,)).fetchone()[0]
+    cur = con.execute("INSERT INTO checklist_items (issue_id, text, done, pos) VALUES (?,?,0,?)", (iid, text, pos))
+    log(con, iid, 'added checklist item "%s"' % text)
+    con.execute("UPDATE issues SET updated=? WHERE id=?", (time.time(), iid))
+    return dict(con.execute("SELECT * FROM checklist_items WHERE id=?", (cur.lastrowid,)).fetchone())
+
+
+def update_check(con, body, q, kid):
+    k = con.execute("SELECT * FROM checklist_items WHERE id=?", (kid,)).fetchone()
+    if not k:
+        raise NotFound()
+    if "text" in body:
+        text = (body["text"] or "").strip()
+        if not text:
+            raise BadRequest("text required")
+        con.execute("UPDATE checklist_items SET text=? WHERE id=?", (text, kid))
+    if "done" in body:
+        done = 1 if body["done"] else 0
+        if done != k["done"]:
+            con.execute("UPDATE checklist_items SET done=? WHERE id=?", (done, kid))
+            log(con, k["issue_id"], '%s "%s"' % ("checked" if done else "unchecked", k["text"]))
+    con.execute("UPDATE issues SET updated=? WHERE id=?", (time.time(), k["issue_id"]))
+    return {"ok": True}
+
+
+def delete_check(con, body, q, kid):
+    k = con.execute("SELECT * FROM checklist_items WHERE id=?", (kid,)).fetchone()
+    if k:
+        con.execute("DELETE FROM checklist_items WHERE id=?", (kid,))
+        log(con, k["issue_id"], 'removed checklist item "%s"' % k["text"])
+    return {"ok": True}
+
+
+def find_by_key(con, ref):
+    m = re.fullmatch(r"([A-Za-z0-9]+)-(\d+)", (ref or "").strip())
+    if not m:
+        return None
+    return con.execute(
+        "SELECT i.id, i.project_id, i.archived FROM issues i JOIN projects p ON p.id=i.project_id "
+        "WHERE lower(p.key)=lower(?) AND i.num=?", (m.group(1), int(m.group(2)))).fetchone()
+
+
+def resolve(con, body, q):
+    r = find_by_key(con, q.get("key", [""])[0])
+    if not r:
+        raise NotFound()
+    return dict(r)
+
+
+def add_blocker(con, body, q, iid):
+    other = find_by_key(con, body.get("key"))
+    if not other:
+        raise BadRequest("no issue with that key")
+    if other["id"] == iid:
+        raise BadRequest("an issue cannot block itself")
+    if not con.execute("SELECT 1 FROM issues WHERE id=?", (iid,)).fetchone():
+        raise NotFound()
+    cur = con.execute("INSERT OR IGNORE INTO issue_blocks (blocked_id, blocker_id) VALUES (?,?)", (iid, other["id"]))
+    if cur.rowcount:
+        log(con, iid, "blocked by %s" % issue_key(con, other["id"]))
+        log(con, other["id"], "now blocks %s" % issue_key(con, iid))
+    return {"ok": True}
+
+
+def remove_blocker(con, body, q, iid, bid):
+    cur = con.execute("DELETE FROM issue_blocks WHERE blocked_id=? AND blocker_id=?", (iid, bid))
+    if cur.rowcount:
+        log(con, iid, "no longer blocked by %s" % issue_key(con, bid))
+        log(con, bid, "no longer blocks %s" % issue_key(con, iid))
+    return {"ok": True}
+
+
 ROUTES = [
     ("GET", r"/api/projects", list_projects),
     ("POST", r"/api/projects", create_project),
@@ -362,6 +591,15 @@ ROUTES = [
     ("DELETE", r"/api/issues/(\d+)", delete_issue),
     ("POST", r"/api/issues/(\d+)/comments", create_comment),
     ("GET", r"/api/tags", list_tags),
+    ("PATCH", r"/api/tags/(\d+)", update_tag),
+    ("GET", r"/api/search", search),
+    ("GET", r"/api/resolve", resolve),
+    ("GET", r"/api/projects/(\d+)/archived", archived_issues),
+    ("POST", r"/api/issues/(\d+)/checklist", add_check),
+    ("PATCH", r"/api/checklist/(\d+)", update_check),
+    ("DELETE", r"/api/checklist/(\d+)", delete_check),
+    ("POST", r"/api/issues/(\d+)/blockers", add_blocker),
+    ("DELETE", r"/api/issues/(\d+)/blockers/(\d+)", remove_blocker),
     ("DELETE", r"/api/tags/(\d+)", delete_tag),
     ("POST", r"/api/issues/(\d+)/tags", add_issue_tag),
     ("DELETE", r"/api/issues/(\d+)/tags/(\d+)", remove_issue_tag),
@@ -403,6 +641,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.serve_file(unquote(path[7:]))
             if method == "GET" and not path.startswith("/api/"):
                 return self.serve_static(path)
+            if method == "GET" and path == "/api/backup":
+                return self.backup()
             if method == "POST" and path == "/api/upload":
                 return self.upload(query)
             for m, pattern, fn in ROUTES:
@@ -428,6 +668,33 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = lambda self: self.dispatch("POST")
     do_PATCH = lambda self: self.dispatch("PATCH")
     do_DELETE = lambda self: self.dispatch("DELETE")
+
+    def backup(self):
+        """Zip a consistent database snapshot plus all uploads; unzip in the app folder to restore."""
+        stamp = time.strftime("%Y%m%d-%H%M")
+        with tempfile.TemporaryDirectory(dir=DATA) as tmp:
+            snap = os.path.join(tmp, "taskhole.db")
+            src, dst = sqlite3.connect(DB_PATH), sqlite3.connect(snap)
+            src.backup(dst)
+            src.close()
+            dst.close()
+            zpath = os.path.join(tmp, "backup.zip")
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+                z.write(snap, "data/taskhole.db", compress_type=zipfile.ZIP_DEFLATED)
+                for name in sorted(os.listdir(UPLOADS)):
+                    z.write(os.path.join(UPLOADS, name), "data/uploads/" + name)
+            size = os.path.getsize(zpath)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="taskhole-backup-%s.zip"' % stamp)
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with open(zpath, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
 
     def serve_static(self, path):
         if path in ("/", ""):
@@ -540,6 +807,11 @@ def main():
             con.execute("ALTER TABLE issues ADD COLUMN difficulty INTEGER")
         if not con.execute("SELECT 1 FROM projects").fetchone():
             create_project(con, {"name": "My First Project"}, {})
+        if "ai" not in [r["name"] for r in con.execute("PRAGMA table_info(comments)")]:
+            con.execute("ALTER TABLE comments ADD COLUMN ai INTEGER NOT NULL DEFAULT 0")
+        for table, name, decl in (("issues", "archived", "INTEGER NOT NULL DEFAULT 0"), ("issues", "due", "TEXT")):
+            if name not in [r["name"] for r in con.execute("PRAGMA table_info(%s)" % table)]:
+                con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, decl))
         get_tag(con, AI_TAG)
     con.close()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
