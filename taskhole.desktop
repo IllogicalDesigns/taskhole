@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Taskhole
+Comment=Where tasks go to disappear
+Exec=/home/tiny/taskhole/taskhole.sh
+Icon=/home/tiny/taskhole/static/icon.svg
+Terminal=false
+Categories=Office;ProjectManagement;

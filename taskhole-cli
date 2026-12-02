@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Command line client for Taskhole. Used by the taskhole-* Claude Code skills."""
+import argparse
+import http.client
+import json
+import mimetypes
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+
+BASE = os.environ.get("TASKHOLE_URL", "http://127.0.0.1:8765")
+HERE = os.path.dirname(os.path.abspath(__file__))
+U = urllib.parse.urlparse(BASE)
+
+
+def conn():
+    return http.client.HTTPConnection(U.hostname, U.port, timeout=300)
+
+
+def raw(method, path, body=None, headers=None):
+    c = conn()
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    try:
+        out = json.loads(data)
+    except ValueError:
+        out = {}
+    if r.status >= 400:
+        die(out.get("error") or f"HTTP {r.status} on {method} {path}")
+    return out
+
+
+def api(method, path, body=None):
+    return raw(method, path, json.dumps(body) if body is not None else None,
+               {"Content-Type": "application/json"} if body is not None else {})
+
+
+def die(msg):
+    print("error: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def ensure_server():
+    try:
+        conn().request("GET", "/api/projects")
+        return
+    except OSError:
+        pass
+    if U.hostname not in ("127.0.0.1", "localhost"):
+        die(f"cannot reach {BASE}")
+    env = dict(os.environ, TASKHOLE_PORT=str(U.port or 8765))
+    os.makedirs(os.path.join(HERE, "data"), exist_ok=True)
+    log = open(os.path.join(HERE, "data", "server.log"), "ab")
+    subprocess.Popen([sys.executable, os.path.join(HERE, "server.py")], env=env,
+                     stdout=log, stderr=log, start_new_session=True)
+    for _ in range(50):
+        time.sleep(0.1)
+        try:
+            conn().request("GET", "/api/projects")
+            return
+        except OSError:
+            pass
+    die("server did not start")
+
+
+def find_project(ref):
+    projects = api("GET", "/api/projects")
+    if ref is None:
+        if len(projects) == 1:
+            return projects[0]
+        die("several projects; pass -p NAME. Have: " + ", ".join(p["name"] for p in projects))
+    for p in projects:
+        if str(p["id"]) == ref or p["name"].lower() == ref.lower() or p["key"].lower() == ref.lower():
+            return p
+    hits = [p for p in projects if ref.lower() in p["name"].lower()]
+    if len(hits) == 1:
+        return hits[0]
+    die(f"no unique project matching '{ref}'. Have: " + ", ".join(p["name"] for p in projects))
+
+
+def find_column(board, ref):
+    for c in board["columns"]:
+        if str(c["id"]) == ref or c["name"].lower() == ref.lower():
+            return c
+    hits = [c for c in board["columns"] if ref.lower() in c["name"].lower()]
+    if len(hits) == 1:
+        return hits[0]
+    die(f"no column '{ref}'. Have: " + ", ".join(c["name"] for c in board["columns"]))
+
+
+def find_issue(ref):
+    """ref is KEY-NUM (e.g. OPEN-3)."""
+    if "-" not in ref:
+        die("issue ref looks like KEY-3; run 'projects' / 'board' to see keys")
+    key, _, num = ref.rpartition("-")
+    if not num.isdigit():
+        die("bad issue ref " + ref)
+    for p in api("GET", "/api/projects"):
+        if p["key"].lower() == key.lower():
+            board = api("GET", f"/api/projects/{p['id']}/board")
+            for i in board["issues"]:
+                if i["num"] == int(num):
+                    return p, board, i
+    die("issue not found: " + ref)
+
+
+def line(p, board, i):
+    col = next(c["name"] for c in board["columns"] if c["id"] == i["column_id"])
+    tags = ",".join(t["name"] for t in i["tags"])
+    d = f" D{i['difficulty']}" if i["difficulty"] is not None else ""
+    return f"{p['key']}-{i['num']} [{col}] ({i['priority']}{d}) {i['title']}" + (f"  #{tags}" if tags else "")
+
+
+def cmd_projects(a):
+    for p in api("GET", "/api/projects"):
+        print(f"{p['key']}\t{p['name']}")
+
+
+def cmd_board(a):
+    p = find_project(a.project)
+    board = api("GET", f"/api/projects/{p['id']}/board")
+    order = {"high": 0, "medium": 1, "low": 2}
+    for col in board["columns"]:
+        if a.column and find_column(board, a.column)["id"] != col["id"]:
+            continue
+        items = [i for i in board["issues"] if i["column_id"] == col["id"]
+                 and all(any(t["name"].lower() == w.lower() for t in i["tags"]) for w in a.tag)]
+        items.sort(key=lambda i: (order[i["priority"]], -(i["difficulty"] or -1)))
+        print(f"== {col['name']} ({len(items)})")
+        for i in items:
+            print("  " + line(p, board, i))
+
+
+def cmd_show(a):
+    p, board, i = find_issue(a.issue)
+    full = api("GET", f"/api/issues/{i['id']}")
+    print(line(p, board, i))
+    print(f"created {time.strftime('%Y-%m-%d %H:%M', time.localtime(full['created']))}")
+    print("\n" + (full["description"] or "(no description)"))
+    for att in full["attachments"]:
+        print(f"\n[attachment] {att['filename']} {BASE}{att['url']}")
+    for c in full["comments"]:
+        print(f"\n--- comment {time.strftime('%Y-%m-%d %H:%M', time.localtime(c['created']))} (id {c['id']})")
+        print(c["body"])
+        for att in c["attachments"]:
+            print(f"[attachment] {att['filename']} {BASE}{att['url']}")
+
+
+def upload(issue_id, path):
+    if not os.path.isfile(path):
+        die("no such file: " + path)
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    c = conn()
+    with open(path, "rb") as f:
+        c.request("POST", f"/api/upload?issue={issue_id}&name={urllib.parse.quote(os.path.basename(path))}",
+                  body=f, headers={"Content-Type": mime, "Content-Length": str(os.path.getsize(path))})
+        r = c.getresponse()
+        out = json.loads(r.read())
+    if r.status >= 400:
+        die(out.get("error", "upload failed"))
+    return out
+
+
+def cmd_add(a):
+    p = find_project(a.project)
+    board = api("GET", f"/api/projects/{p['id']}/board")
+    col = find_column(board, a.column) if a.column else board["columns"][0]
+    body = {"title": a.title, "column_id": col["id"], "description": a.desc or "",
+            "priority": a.priority, "tags": a.tag, "ai": not a.human}
+    if a.difficulty is not None:
+        body["difficulty"] = a.difficulty
+    i = api("POST", f"/api/projects/{p['id']}/issues", body)
+    for f in a.attach:
+        upload(i["id"], f)
+    print(f"created {p['key']}-{i['num']} in {col['name']}")
+
+
+def cmd_edit(a):
+    p, board, i = find_issue(a.issue)
+    body = {}
+    if a.title is not None: body["title"] = a.title
+    if a.desc is not None: body["description"] = a.desc
+    if a.priority: body["priority"] = a.priority
+    if a.difficulty is not None: body["difficulty"] = a.difficulty
+    if not body:
+        die("nothing to change")
+    api("PATCH", f"/api/issues/{i['id']}", body)
+    print("updated " + a.issue)
+
+
+def cmd_move(a):
+    p, board, i = find_issue(a.issue)
+    col = find_column(board, a.column)
+    api("PATCH", f"/api/issues/{i['id']}", {"column_id": col["id"]})
+    print(f"moved {a.issue} to {col['name']}")
+
+
+def cmd_comment(a):
+    p, board, i = find_issue(a.issue)
+    ids = [upload(i["id"], f)["id"] for f in a.attach]
+    api("POST", f"/api/issues/{i['id']}/comments", {"body": a.text, "attachments": ids})
+    print("commented on " + a.issue)
+
+
+def cmd_attach(a):
+    p, board, i = find_issue(a.issue)
+    for f in a.files:
+        upload(i["id"], f)
+    print(f"attached {len(a.files)} file(s) to {a.issue}")
+
+
+def cmd_tag(a):
+    p, board, i = find_issue(a.issue)
+    for t in a.tags:
+        api("POST", f"/api/issues/{i['id']}/tags", {"name": t})
+    print(f"tagged {a.issue}: " + ", ".join(a.tags))
+
+
+def cmd_untag(a):
+    p, board, i = find_issue(a.issue)
+    for t in a.tags:
+        match = [x for x in i["tags"] if x["name"].lower() == t.lower()]
+        if not match:
+            die(f"{a.issue} has no tag '{t}'")
+        api("DELETE", f"/api/issues/{i['id']}/tags/{match[0]['id']}")
+    print(f"untagged {a.issue}: " + ", ".join(a.tags))
+
+
+def cmd_delete(a):
+    p, board, i = find_issue(a.issue)
+    api("DELETE", f"/api/issues/{i['id']}")
+    print("deleted " + a.issue)
+
+
+def cmd_column(a):
+    p = find_project(a.project)
+    api("POST", f"/api/projects/{p['id']}/columns", {"name": a.name})
+    print(f"added column {a.name} to {p['name']}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="taskhole-cli")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, **kw):
+        s = sub.add_parser(name, **kw)
+        s.set_defaults(fn=fn)
+        return s
+
+    add("projects", cmd_projects)
+    s = add("board", cmd_board); s.add_argument("-p", "--project"); s.add_argument("-c", "--column"); s.add_argument("--tag", action="append", default=[])
+    s = add("show", cmd_show); s.add_argument("issue")
+    s = add("add", cmd_add)
+    s.add_argument("title"); s.add_argument("-p", "--project"); s.add_argument("-c", "--column")
+    s.add_argument("-d", "--desc"); s.add_argument("--priority", choices=["low", "medium", "high"], default="medium")
+    s.add_argument("--difficulty", type=int); s.add_argument("--tag", action="append", default=[])
+    s.add_argument("--attach", action="append", default=[]); s.add_argument("--human", action="store_true", help="do not add the AI added tag")
+    s = add("edit", cmd_edit)
+    s.add_argument("issue"); s.add_argument("--title"); s.add_argument("-d", "--desc")
+    s.add_argument("--priority", choices=["low", "medium", "high"]); s.add_argument("--difficulty", type=int)
+    s = add("move", cmd_move); s.add_argument("issue"); s.add_argument("column")
+    s = add("comment", cmd_comment); s.add_argument("issue"); s.add_argument("text"); s.add_argument("--attach", action="append", default=[])
+    s = add("attach", cmd_attach); s.add_argument("issue"); s.add_argument("files", nargs="+")
+    s = add("tag", cmd_tag); s.add_argument("issue"); s.add_argument("tags", nargs="+")
+    s = add("untag", cmd_untag); s.add_argument("issue"); s.add_argument("tags", nargs="+")
+    s = add("delete", cmd_delete); s.add_argument("issue")
+    s = add("column-add", cmd_column); s.add_argument("name"); s.add_argument("-p", "--project")
+
+    a = ap.parse_args()
+    ensure_server()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

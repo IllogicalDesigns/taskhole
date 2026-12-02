@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taskhole</title>
+<link rel="icon" href="/icon.svg">
+<style>
+:root {
+  --bg: #000; --panel: #000; --card: #0d0e11; --line: #2a2d33; --text: #e6e8ec;
+  --dim: #8b93a1; --accent: #f2b134; --accent-ink: #1a1405; --danger: #e5584f;
+  --low: #5aa9e6; --medium: #f2b134; --high: #e5584f;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; display: flex; flex-direction: column; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+button:hover { border-color: var(--dim); }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+button.danger { color: var(--danger); }
+button.ghost { background: none; border-color: transparent; color: var(--dim); }
+button.ghost:hover { color: var(--text); }
+input, select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; width: 100%; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+textarea { resize: vertical; }
+
+header { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.logo { font-weight: 700; font-size: 18px; color: var(--accent); margin-right: 8px; display: flex; align-items: center; gap: 6px; }
+.logo img { width: 24px; height: 24px; }
+header select { width: auto; min-width: 180px; font-weight: 600; }
+.spacer { flex: 1; }
+.sortopt { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+.sortopt input { width: auto; }
+#sort-diff-dir { min-width: 0; font-weight: 400; }
+.diff { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
+
+#filterbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 16px 0; min-height: 8px; }
+#filterbar:empty { padding: 0; }
+.tag { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--c, var(--line)); color: var(--c, var(--dim)); border-radius: 10px; padding: 0 8px; font-size: 12px; line-height: 18px; background: none; cursor: default; white-space: nowrap; }
+.tag.btn { cursor: pointer; }
+.tag.on { background: var(--c); color: #000; }
+.tag .x { cursor: pointer; opacity: .7; }
+.card .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+#i-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+#board { flex: 1; display: flex; gap: 14px; padding: 16px; overflow-x: auto; align-items: flex-start; }
+.col { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; width: 300px; flex: none; max-height: 100%; display: flex; flex-direction: column; }
+.col.over { border-color: var(--accent); }
+.col-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; }
+.col-head h3 { margin: 0; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; flex: 1; }
+.count { background: var(--card); border-radius: 10px; padding: 0 8px; color: var(--dim); font-size: 12px; }
+.cards { padding: 0 10px; overflow-y: auto; flex: 1; min-height: 24px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; margin-bottom: 8px; cursor: pointer; }
+.card:hover { border-color: var(--dim); }
+.card.dragging { opacity: .4; }
+.card .title { margin-bottom: 6px; word-break: break-word; }
+.meta { display: flex; align-items: center; gap: 10px; color: var(--dim); font-size: 12px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.dot.low { background: var(--low); } .dot.medium { background: var(--medium); } .dot.high { background: var(--high); }
+.add { padding: 8px 10px 10px; }
+.add button { width: 100%; text-align: left; }
+.newcol { width: 300px; flex: none; }
+
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 0; }
+dialog::backdrop { background: rgba(0,0,0,.85); }
+#issue-dlg { width: min(980px, 94vw); height: min(88vh, 900px); }
+.dlg-grid { display: grid; grid-template-columns: 1fr 240px; height: 100%; }
+.dlg-main { padding: 18px 20px; overflow-y: auto; }
+.dlg-side { padding: 18px 16px; border-left: 1px solid var(--line); background: #08090b; overflow-y: auto; }
+.dlg-side label { display: block; color: var(--dim); font-size: 12px; margin: 12px 0 4px; text-transform: uppercase; letter-spacing: .05em; }
+.dlg-side label:first-child { margin-top: 0; }
+.key { color: var(--dim); font-size: 12px; margin-bottom: 6px; }
+#i-title { font-size: 20px; font-weight: 600; background: transparent; border-color: transparent; padding: 4px 6px; margin-left: -6px; }
+#i-title:hover, #i-title:focus { border-color: var(--line); }
+h4 { margin: 20px 0 8px; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); }
+.files { display: flex; flex-wrap: wrap; gap: 10px; }
+.file { position: relative; max-width: 100%; }
+.file img, .file video { max-width: 100%; max-height: 360px; border-radius: 8px; border: 1px solid var(--line); display: block; background: #000; }
+.file img { cursor: zoom-in; }
+.files.thumbs .file img, .files.thumbs .file video { max-height: 120px; max-width: 200px; }
+.file .x { position: absolute; top: 4px; right: 4px; background: rgba(0,0,0,.7); padding: 0 7px; line-height: 20px; display: none; }
+.file:hover .x { display: block; }
+.file a.doc { display: block; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; color: var(--text); text-decoration: none; }
+.comment { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+.comment .when { color: var(--dim); font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.comment .when .spacer { flex: 1; }
+.comment .text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
+.comment .text a, .desc-view a { color: var(--accent); }
+.composer { border: 1px dashed var(--line); border-radius: 8px; padding: 8px; }
+.composer.drag { border-color: var(--accent); }
+.composer .row { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+.hint { color: var(--dim); font-size: 12px; }
+#lightbox { background: none; border: 0; max-width: 96vw; max-height: 96vh; }
+#lightbox img { max-width: 96vw; max-height: 96vh; display: block; }
+.empty { color: var(--dim); padding: 6px 2px; font-size: 13px; }
+.menu { position: relative; }
+.menu-pop { position: absolute; right: 0; top: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 4px; z-index: 5; min-width: 150px; }
+.menu-pop button { display: block; width: 100%; text-align: left; border: 0; background: none; }
+.menu-pop button:hover { background: #1a1c21; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><img src="/icon.svg" alt="">Taskhole</div>
+  <select id="project-select" title="Project"></select>
+  <button id="new-project">+ Project</button>
+  <button id="rename-project" class="ghost">Rename</button>
+  <button id="delete-project" class="ghost danger">Delete</button>
+  <div class="spacer"></div>
+  <span class="hint">Sort:</span>
+  <label class="hint sortopt"><input type="checkbox" id="sort-prio"> Priority</label>
+  <label class="hint sortopt"><input type="checkbox" id="sort-diff"> Difficulty</label>
+  <select id="sort-diff-dir" title="Difficulty order"><option value="desc">hardest first</option><option value="asc">easiest first</option></select>
+</header>
+<div id="filterbar"></div>
+<div id="board"></div>
+
+<dialog id="issue-dlg">
+  <div class="dlg-grid">
+    <div class="dlg-main">
+      <div class="key" id="i-key"></div>
+      <input id="i-title" placeholder="Title">
+      <h4>Description</h4>
+      <textarea id="i-desc" rows="6" placeholder="What's going on?"></textarea>
+      <h4>Attachments</h4>
+      <div id="i-files" class="files thumbs"></div>
+      <div style="margin-top:8px"><button id="i-attach">+ Add images / videos</button></div>
+      <h4>Comments</h4>
+      <div id="i-comments"></div>
+      <div class="composer" id="composer">
+        <textarea id="c-body" rows="3" placeholder="Add a comment. Paste or drop images and videos here."></textarea>
+        <div id="c-pending" class="files thumbs" style="margin-top:8px"></div>
+        <div class="row">
+          <button id="c-attach">Attach</button>
+          <span class="hint" id="c-status"></span>
+          <div class="spacer"></div>
+          <button class="primary" id="c-post">Comment</button>
+        </div>
+      </div>
+    </div>
+    <div class="dlg-side">
+      <label>Status</label><select id="i-column"></select>
+      <label>Priority</label>
+      <select id="i-priority"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
+      <label>Difficulty (0-100)</label><input id="i-diff" type="number" min="0" max="100" step="1" placeholder="unset">
+      <label>Tags</label><div id="i-tags"></div><input id="i-tag-input" list="tag-list" placeholder="add tag, Enter">
+      <datalist id="tag-list"></datalist>
+      <label>Created</label><div id="i-created" class="hint"></div>
+      <label>Updated</label><div id="i-updated" class="hint"></div>
+      <div style="margin-top:24px; display:flex; gap:8px;">
+        <button id="i-close" style="flex:1">Close</button>
+        <button id="i-delete" class="danger">Delete</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+<dialog id="lightbox"><img alt=""></dialog>
+<input type="file" id="file-input" multiple accept="image/*,video/*,audio/*,*/*" hidden>
+
+<script src="/app.js"></script>
+</body>
+</html>
